@@ -411,6 +411,8 @@ The Variant Tracker observes the responses Speedis sends for selected URLs and c
 
 > The Variant Tracker reuses Redis to store its counters, so the `redis` block is mandatory whenever this module is enabled.
 
+The counters are stored under `vary:<key>`. `<key>` is the cache key of the request when the cache module generated one. When there is none (the cache is disabled, or a hook answered the request before the cache key was generated, e.g. a `401` while resolving the user), Speedis builds it as `<origin id>:<METHOD>:<path>`, using the same format as the cache key, with the query parameters **always sorted** so the same URL with its parameters in a different order is counted once. This fallback key does not include the request body fingerprint nor the fields named by the `Vary` header, so `POST` requests to the same URL with different bodies share one counter.
+
 | Field | Type | Mandatory | Default | Description |
 |-------|------|-----------|---------|-------------|
 | `enabled` | Boolean | No | `true` | Enables the Variant Tracker for this origin. |

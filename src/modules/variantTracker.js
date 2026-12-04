@@ -69,7 +69,7 @@ export function initVariantsTracker(server, opts) {
     // for example, to gather statistics.
     server.addHook('onResponse', async (request, reply) => {
         if (reply.variantId) {
-            const counters = 'vary:' + request.cacheKey
+            const counters = 'vary:' + buildVaryKey(opts, request)
             try {
                 server.redisBreaker
                     ? await server.redisBreaker.fire('zIncrBy', [counters, 1, reply.variantId])
@@ -80,6 +80,45 @@ export function initVariantsTracker(server, opts) {
             }
         }
     })
+
+}
+
+/**
+ * Returns the key that identifies the resource whose variants are counted.
+ *
+ * It is the cache key when the cache module generated one. It can be missing when
+ * the cache is disabled, or when a hook answered the request before the handler
+ * generated it (e.g. a 401 raised while resolving the user). In that case the key
+ * is built from the origin id, the method and the path, in the same format used
+ * by the cache. The query parameters are always sorted, like the cache does with
+ * `sortQueryParams`, so the same URL with its parameters in a different order is
+ * counted once.
+ *
+ * Unlike the cache key, this fallback does not include the body fingerprint
+ * nor the fields named by the Vary header.
+ *
+ * @param {object} opts - The origin configuration.
+ * @param {object} request - The Fastify request.
+ * @returns {string} The key.
+ */
+export function buildVaryKey(opts, request) {
+
+    if (request.cacheKey) return request.cacheKey
+
+    const [base, queryString] = request.path.split('?')
+    let path = base
+    if (queryString) {
+        const sortedParams = [...new URLSearchParams(queryString).entries()]
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([key, value]) => `${key}=${value}`)
+            .join('&')
+        if (sortedParams) path = `${base}?${sortedParams}`
+    }
+
+    let urlKey = path.replaceAll('/', ':')
+    if (urlKey.startsWith(':')) urlKey = urlKey.slice(1)
+
+    return [opts.id, request.method, urlKey].join(':')
 
 }
 
