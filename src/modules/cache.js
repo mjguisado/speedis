@@ -65,7 +65,8 @@ export function initCache(server, opts) {
         request.cacheSettings = {}
         request.cacheableUrlPattern = null
         for (const cacheable of opts.cache.cacheables) {
-            if (cacheable.re.test(request.raw.url)) {
+            // The patterns are applied to the path without the origin prefix (query string included).
+            if (cacheable.re.test(request.path)) {
                 // Only methods declared in cacheSettings.methods are cacheable for this URL.
                 // RFC 9111 §3 allows caching responses to non-safe methods (e.g. POST) when
                 // explicit freshness information is provided; SOAP/GraphQL is the main use case.

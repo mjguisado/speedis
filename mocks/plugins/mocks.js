@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'crypto'
 import { decodeProtectedHeader, jwtVerify, compactDecrypt, createRemoteJWKSet } from 'jose'
 
 export default async function (server, opts) {
@@ -468,6 +469,126 @@ export default async function (server, opts) {
             .code(200)
             .type(mimeType)
             .send(request.body)
+    })
+
+    // ========================================
+    // SERVICIOS PARA PROBAR EL VARIANT TRACKER
+    // ========================================
+    // Tres servicios que representan los dos extremos y el caso habitual:
+    //
+    //   /public/variants/constant/:id  Siempre devuelve exactamente lo mismo.
+    //   /public/variants/random/:id    Siempre devuelve algo distinto.
+    //   /public/variants/periodic/:id  Devuelve lo mismo durante un periodo de tiempo
+    //                                  y cambia al terminar. Soporta GET condicionales.
+    //
+    // Parámetros comunes de la query string (opcionales):
+    //   delay=<ms>   Retraso artificial antes de responder.
+    //   cc=<valor>   Valor de la cabecera Cache-Control de la respuesta.
+
+    async function variantsCommon(request, reply) {
+        const delay = parseInt(request.query['delay'])
+        if (!Number.isNaN(delay) && delay > 0) {
+            await new Promise(resolve => setTimeout(resolve, delay))
+        }
+        if (request.query['cc']) reply.header('cache-control', request.query['cc'])
+    }
+
+    // Siempre la misma respuesta (para un mismo id).
+    server.get('/public/variants/constant/:id', async (request, reply) => {
+        await variantsCommon(request, reply)
+        return reply.send({
+            id: request.params.id,
+            kind: 'constant',
+            message: 'This response is always the same.'
+        })
+    })
+
+    // Una respuesta distinta en cada petición.
+    server.get('/public/variants/random/:id', async (request, reply) => {
+        await variantsCommon(request, reply)
+        return reply.send({
+            id: request.params.id,
+            kind: 'random',
+            nonce: randomUUID(),
+            generatedAt: new Date().toISOString()
+        })
+    })
+
+    const PERIODIC_DEFAULT_PERIOD = 10
+    const PERIODIC_MAX_PERIOD = 86400
+
+    // Compara dos ETags con la función de comparación débil (RFC 9110 §8.8.3.2).
+    function etagMatches(ifNoneMatch, etag) {
+        const weak = value => value.trim().replace(/^W\//, '')
+        return ifNoneMatch.split(',').some(candidate => {
+            const c = candidate.trim()
+            return c === '*' || weak(c) === weak(etag)
+        })
+    }
+
+    /**
+     * Devuelve la misma respuesta durante un periodo de tiempo y otra distinta al terminar.
+     *
+     * El tiempo se divide en ventanas de `period` segundos alineadas con el reloj
+     * (floor(now / period)). Dentro de una ventana el cuerpo, el ETag y el Last-Modified
+     * son siempre los mismos; al cambiar de ventana cambian los tres.
+     *
+     * Query string:
+     *   period=<segundos>  Duración de la ventana. Por defecto 10. Máximo 86400.
+     *
+     * Soporta GET condicionales (RFC 9110 §13):
+     *   - If-None-Match: 304 si algún ETag coincide (o es *). Tiene prioridad.
+     *   - If-Modified-Since: 304 si la ventana actual empezó antes o en esa fecha.
+     */
+    server.get('/public/variants/periodic/:id', async (request, reply) => {
+
+        await variantsCommon(request, reply)
+
+        const period = request.query['period'] === undefined
+            ? PERIODIC_DEFAULT_PERIOD
+            : Number(request.query['period'])
+        if (!Number.isInteger(period) || period < 1 || period > PERIODIC_MAX_PERIOD) {
+            return reply.code(400).send({
+                error: 'invalid_period',
+                error_description: `period must be an integer number of seconds between 1 and ${PERIODIC_MAX_PERIOD}`
+            })
+        }
+
+        const id = request.params.id
+        const windowIndex = Math.floor(Date.now() / (period * 1000))
+        const validFrom = new Date(windowIndex * period * 1000)
+        const validUntil = new Date((windowIndex + 1) * period * 1000)
+        const etag = '"' + createHash('md5').update(`${id}:${period}:${windowIndex}`).digest('hex') + '"'
+        const lastModified = validFrom.toUTCString()
+
+        reply.headers({
+            'etag': etag,
+            'last-modified': lastModified,
+            'x-mocks-window': String(windowIndex)
+        })
+
+        // https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.2
+        // If-None-Match has priority: If-Modified-Since is ignored when it is present.
+        const ifNoneMatch = request.headers['if-none-match']
+        const ifModifiedSince = request.headers['if-modified-since']
+        let notModified = false
+        if (ifNoneMatch) {
+            notModified = etagMatches(ifNoneMatch, etag)
+        } else if (ifModifiedSince) {
+            const since = Date.parse(ifModifiedSince)
+            // An invalid date is ignored.
+            notModified = !Number.isNaN(since) && validFrom.getTime() <= since
+        }
+        if (notModified) return reply.code(304).send()
+
+        return reply.send({
+            id,
+            kind: 'periodic',
+            period,
+            window: windowIndex,
+            validFrom: validFrom.toISOString(),
+            validUntil: validUntil.toISOString()
+        })
     })
 
     // ========================================

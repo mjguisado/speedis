@@ -187,7 +187,9 @@
     },
     "variantsTracker": {
         "urlPatterns": [
-            "/mocks/public/users/*"
-        ]
+            "/mocks/public/variants/.*"
+        ],
+        "ttl": 3600,
+        "maxVariants": 20
     }
 }

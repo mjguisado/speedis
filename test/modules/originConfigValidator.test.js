@@ -234,6 +234,40 @@ suite('OriginConfigValidator Module', () => {
         })
     })
 
+    suite('variantsTracker ttl and maxVariants', () => {
+
+        const withTracker = (variantsTracker) => ({
+            ...minimalOrigin(),
+            variantsTracker,
+            redis: { redisOptions: { url: 'redis://x' } }
+        })
+
+        test('both limits are optional and have no default', () => {
+            const config = withTracker({ urlPatterns: ['/x'] })
+            const result = check(config)
+            assert.strictEqual(result.valid, true)
+            assert.strictEqual(config.variantsTracker.ttl, undefined)
+            assert.strictEqual(config.variantsTracker.maxVariants, undefined)
+        })
+
+        test('valid ttl and maxVariants → valid', () => {
+            assert.strictEqual(check(withTracker({ urlPatterns: ['/x'], ttl: 3600, maxVariants: 50 })).valid, true)
+        })
+
+        test('ttl lower than 1 → invalid', () => {
+            assert.strictEqual(check(withTracker({ urlPatterns: ['/x'], ttl: 0 })).valid, false)
+        })
+
+        test('maxVariants lower than 1 → invalid', () => {
+            assert.strictEqual(check(withTracker({ urlPatterns: ['/x'], maxVariants: 0 })).valid, false)
+        })
+
+        test('non integer ttl or maxVariants → invalid', () => {
+            assert.strictEqual(check(withTracker({ urlPatterns: ['/x'], ttl: 1.5 })).valid, false)
+            assert.strictEqual(check(withTracker({ urlPatterns: ['/x'], maxVariants: '10' })).valid, false)
+        })
+    })
+
     suite('Conditional: authentication required for private caching', () => {
 
         const withRedis = (extra) => ({

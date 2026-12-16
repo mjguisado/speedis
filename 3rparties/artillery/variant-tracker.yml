@@ -1,0 +1,155 @@
+# ---------------------------------------------------------------------------
+# Artillery scenario – Variant Tracker
+#
+# Exercises the three mock services that represent the two extremes and the
+# usual case. They are NOT cached by Speedis (see conf/origins/cache.json) but
+# they are tracked by the Variant Tracker:
+#
+#   constant  /mocks/public/variants/constant/:id   Always the same response.
+#   random    /mocks/public/variants/random/:id     A different response every time.
+#   periodic  /mocks/public/variants/periodic/:id   The same response during
+#                                                   `period` seconds, then another one.
+#                                                   Supports conditional GETs.
+#
+# The target is HAProxy as published on the host (http://localhost, port 80).
+# Every request carries the header `Host: mocks`, which HAProxy uses to route
+# it to the `cache` origin of Speedis.
+#
+# Run all the scenarios together (about 2 minutes):
+#
+#   artillery run 3rparties/artillery/variant-tracker.yml
+#
+# Run a single scenario to see it isolated:
+#
+#   artillery run --scenario-name periodic-conditional 3rparties/artillery/variant-tracker.yml
+#
+# Use another target with -t. For instance, from a container attached to the
+# compose network, where HAProxy is reachable as `haproxy` (the way load-test.yml
+# is run):
+#
+#   docker run --rm -it \
+#     --network speedis_default \
+#     -v $(pwd)/3rparties/artillery:/scripts \
+#     artilleryio/artillery:latest \
+#     run -t http://haproxy /scripts/variant-tracker.yml
+#
+# What to look at:
+#
+#   1. In the Artillery report, `http.codes.304` are the conditional requests
+#      that found the same version of the resource (periodic-conditional only).
+#
+#   2. In Redis, one sorted set per tracked resource (vary:<cache key>), whose
+#      members are the fingerprints and whose scores are how many times each one
+#      was served:
+#
+#      docker exec redis redis-cli --scan --pattern 'vary:*'
+#      docker exec redis redis-cli ZRANGE vary:cache:GET:mocks:public:variants:constant:1 0 -1 WITHSCORES REV
+#      docker exec redis redis-cli ZRANGE vary:cache:GET:mocks:public:variants:random:1 0 -1 WITHSCORES REV
+#      docker exec redis redis-cli ZRANGE 'vary:cache:GET:mocks:public:variants:periodic:1?period=10' 0 -1 WITHSCORES REV
+#      docker exec redis redis-cli ZCARD vary:cache:GET:mocks:public:variants:random:1
+#      docker exec redis redis-cli TTL vary:cache:GET:mocks:public:variants:random:1
+#
+#      Expected:
+#        constant  One MD5 member with all the hits.
+#        random    A member per response, but never more than `maxVariants`
+#                  (20 in conf/origins/cache.json): the least frequent are discarded.
+#        periodic  A few MD5 members (one per period elapsed during the test),
+#                  and the member `304` with the conditional requests.
+#
+# Prerequisites:
+#   - Stack running (docker compose up) with the mocks and the origin
+#     configuration of this repository (conf/origins/cache.json).
+# ---------------------------------------------------------------------------
+
+config:
+  target: http://localhost
+  tls:
+    rejectUnauthorized: false
+  http:
+    timeout: 10
+  # Each virtual user picks one value of each variable at random. A small set of
+  # ids keeps the counters concentrated in a few resources, easy to inspect.
+  variables:
+    id:
+      - "1"
+      - "2"
+      - "3"
+    period:
+      - "5"
+      - "10"
+      - "20"
+  phases:
+    - name: 'warm-up'
+      duration: 10s
+      arrivalRate: 5
+    - name: 'steady'
+      duration: 2m
+      arrivalRate: 30
+
+scenarios:
+
+  # ── Extreme 1: the response never changes ──────────────────────────────────
+  - name: 'constant'
+    weight: 3
+    flow:
+      - get:
+          url: '/mocks/public/variants/constant/{{ id }}'
+          headers:
+            Host: 'mocks'
+
+  # ── Extreme 2: the response is different every time ────────────────────────
+  - name: 'random'
+    weight: 3
+    flow:
+      - get:
+          url: '/mocks/public/variants/random/{{ id }}'
+          headers:
+            Host: 'mocks'
+
+  # ── Usual service: the response changes every `period` seconds ─────────────
+  # Plain GETs, without validators.
+  - name: 'periodic'
+    weight: 2
+    flow:
+      - get:
+          url: '/mocks/public/variants/periodic/{{ id }}?period=10'
+          headers:
+            Host: 'mocks'
+
+  # ── Usual service with conditional GETs ────────────────────────────────────
+  # The first request gets the validators. The next ones revalidate with them:
+  # a 304 means that the resource has not changed yet, a 200 that its period
+  # has already elapsed. Both validators are tested.
+  - name: 'periodic-conditional'
+    weight: 4
+    flow:
+      - get:
+          url: '/mocks/public/variants/periodic/{{ id }}?period={{ period }}'
+          headers:
+            Host: 'mocks'
+          capture:
+            - header: 'etag'
+              as: 'etag'
+            - header: 'last-modified'
+              as: 'lastModified'
+      - think: 2
+      - get:
+          url: '/mocks/public/variants/periodic/{{ id }}?period={{ period }}'
+          headers:
+            Host: 'mocks'
+            If-None-Match: '{{ etag }}'
+          ifTrue: 'etag'
+      - think: 4
+      - get:
+          url: '/mocks/public/variants/periodic/{{ id }}?period={{ period }}'
+          headers:
+            Host: 'mocks'
+            If-Modified-Since: '{{ lastModified }}'
+          ifTrue: 'lastModified'
+      - think: 6
+      - get:
+          url: '/mocks/public/variants/periodic/{{ id }}?period={{ period }}'
+          headers:
+            Host: 'mocks'
+            If-None-Match: '{{ etag }}'
+          ifTrue: 'etag'

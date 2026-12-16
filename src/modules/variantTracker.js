@@ -24,43 +24,58 @@ export function initVariantsTracker(server, opts) {
 
         let urlTracked = false
         for (const urlPattern of trackedUrlPatterns) {
-            if (urlPattern.test(request.raw.url)) {
+            // The patterns are applied to the path without the origin prefix (query string included).
+            if (urlPattern.test(request.path)) {
                 urlTracked = true
                 break
             }
         }
+        if (!urlTracked) return
 
-        if (urlTracked) {
-            // Transformations are performed using actions that work with targets 
-            // of type request or response. Therefore, we build a response that 
-            // can hold the data to be transformed.
-            const mockResponse = {
-                path: request.path,
-                statusCode: reply.statusCode,
-                headers: reply.getHeaders(),
-                body: payload
-            }
-            if (opts.bff) transform(opts, VARIANTS_TRACKER, mockResponse)
+        // Only a 200 response with body is fingerprinted from its body. Any other
+        // response (no body, redirections, errors, 201, 204, 304...) is identified by
+        // its status code. Thus the counters show how many times a URL returns each
+        // status code, and the content of the error messages (which can be different
+        // on every request) does not create variants. The status code can never
+        // collide with the fingerprint of a body, which is a 32 characters MD5.
+        const statusCode = reply.statusCode
+        if (200 !== statusCode || _isEmptyBody(payload)) {
+            reply.variantId = String(statusCode)
+            return
+        }
 
-            const typeOfBody = typeof mockResponse.body
-            // https://fastify.dev/docs/latest/Reference/Reply/#type-of-the-final-payload
-            if ("string" === typeOfBody) {
-                if (reply.getHeader('content-type')?.toLowerCase().includes('application/json')) {
-                    try {
-                        const json = JSON.parse(mockResponse.body)
-                        const normalized = _normalizeSimpleObject(json)
-                        mockResponse.body = JSON.stringify(normalized)
-                    } catch (error) {
-                        server.log.error(error,
-                            `Origin: ${opts.id}. URL ${request.raw.url}. An error occurred while normalizing the JSON ${mockResponse.body}.`)
-                    }
-                }
-                reply.variantId = crypto.createHash("md5").update(mockResponse.body).digest("hex")
-                reply.header("etag", 'W/"' + reply.variantId + '"')
-            } else {
-                server.log.warn(`Origin: ${opts.id}. URL ${request.raw.url} has a not supported type of body ${typeOfBody}.`)
+        // https://fastify.dev/docs/latest/Reference/Reply/#type-of-the-final-payload
+        const typeOfBody = typeof payload
+        if ("string" !== typeOfBody) {
+            server.log.warn(`Origin: ${opts.id}. URL ${request.raw.url} has a not supported type of body ${typeOfBody}.`)
+            return
+        }
+
+        // Transformations are performed using actions that work with targets
+        // of type request or response. Therefore, we build a response that
+        // can hold the data to be transformed.
+        const mockResponse = {
+            path: request.path,
+            statusCode,
+            headers: reply.getHeaders(),
+            body: payload
+        }
+        if (opts.bff) transform(opts, VARIANTS_TRACKER, mockResponse)
+
+        if (!_isEmptyBody(mockResponse.body)
+            && _isJsonContentType(reply.getHeader('content-type'))) {
+            try {
+                const json = JSON.parse(mockResponse.body)
+                const normalized = _normalizeSimpleObject(json)
+                mockResponse.body = JSON.stringify(normalized)
+            } catch (error) {
+                server.log.error(error,
+                    `Origin: ${opts.id}. URL ${request.raw.url}. An error occurred while normalizing the JSON ${mockResponse.body}.`)
             }
         }
+        reply.variantId = _isEmptyBody(mockResponse.body)
+            ? String(statusCode)
+            : crypto.createHash("md5").update(mockResponse.body).digest("hex")
     })
 
     // The onResponse hook is executed when a response has been sent, 
@@ -70,10 +85,20 @@ export function initVariantsTracker(server, opts) {
     server.addHook('onResponse', async (request, reply) => {
         if (reply.variantId) {
             const counters = 'vary:' + buildVaryKey(opts, request)
+            const fire = (command, args) => server.redisBreaker
+                ? server.redisBreaker.fire(command, args)
+                : server.redis[COMMAND_METHODS[command]](...args)
             try {
-                server.redisBreaker
-                    ? await server.redisBreaker.fire('zIncrBy', [counters, 1, reply.variantId])
-                    : await server.redis.zIncrBy(counters, 1, reply.variantId)
+                await fire('zincrby', [counters, 1, reply.variantId])
+                // Sliding expiration: the key lives while it keeps receiving traffic.
+                if (opts.variantsTracker.ttl) {
+                    await fire('expire', [counters, opts.variantsTracker.ttl])
+                }
+                // Keeps only the maxVariants variants with the highest counters.
+                // Ranks are ascending, so 0..-(max+1) are the ones over the limit.
+                if (opts.variantsTracker.maxVariants) {
+                    await fire('zremrangebyrank', [counters, 0, -(opts.variantsTracker.maxVariants + 1)])
+                }
             } catch (error) {
                 const msg = `Origin: ${opts.id}. An error occurred while counting the variants ${counters} - ${reply.variantId}.`
                 server.log.warn(error, msg)
@@ -81,6 +106,13 @@ export function initVariantsTracker(server, opts) {
         }
     })
 
+}
+
+// Maps the command names understood by the Redis breaker to the client methods.
+const COMMAND_METHODS = {
+    zincrby: 'zIncrBy',
+    expire: 'expire',
+    zremrangebyrank: 'zRemRangeByRank'
 }
 
 /**
@@ -122,16 +154,18 @@ export function buildVaryKey(opts, request) {
 
 }
 
-export function _normalizeComplexObject(obj) {
-    if (Array.isArray(obj)) {
-        return obj.map(_normalizeComplexObject)
-    } else if (obj !== null && typeof obj === 'object') {
-        return Object.keys(obj).sort().reduce((result, key) => {
-            result[key] = _normalizeComplexObject(obj[key])
-            return result
-        }, {})
-    }
-    return obj
+// Whether a Content-Type header is JSON: application/json and any structured
+// syntax suffix +json (application/problem+json, application/vnd.api+json...).
+// The parameters (charset...) are ignored.
+export function _isJsonContentType(contentType) {
+    if (!contentType) return false
+    const mediaType = String(contentType).split(';')[0].trim().toLowerCase()
+    return /^application\/(?:[a-z0-9!#$&^_.-]+\+)?json$/.test(mediaType)
+}
+
+// There is no body when the payload is missing (204, 304...) or it is an empty string (HEAD...).
+export function _isEmptyBody(body) {
+    return body === undefined || body === null || body === ''
 }
 
 export function _normalizeSimpleObject(obj) {

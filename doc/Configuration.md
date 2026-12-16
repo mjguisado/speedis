@@ -20,6 +20,7 @@ Both layers can be loaded either from local JSON files or remotely from a Redis 
 - [Main configuration (`speedis.json`)](#main-configuration-speedisjson)
   - [Fastify options](#fastify-options)
 - [Origin configuration](#origin-configuration)
+  - [URL patterns](#url-patterns)
   - [Origin configuration object](#origin-configuration-object)
     - [`http1xOptions`](#http1xoptions)
     - [`http2Options`](#http2options)
@@ -169,7 +170,7 @@ The schema for an origin sets `additionalProperties: false`; any field not liste
 | Field | Type | Mandatory | Default | Description |
 |-------|------|-----------|---------|-------------|
 | `id` | String | Yes | — | Stable identifier of the origin. Used in logs, metrics (`origin` label) and — unless disabled via `cache.includeOriginIdInCacheKey: false` — as the first segment of the Redis cache key. |
-| `prefix` | String | Yes | — | URL path prefix used to route incoming requests to this origin (e.g. `/cache`). When the request reaches the origin, this prefix is stripped from the path. |
+| `prefix` | String | Yes | — | URL path prefix used to route incoming requests to this origin (e.g. `/cache`). The prefix is used **only** to select the origin: once the origin is selected it is stripped, and every module (cache, BFF, Variant Tracker, cache keys, ...) works with the path without it. See [URL patterns](#url-patterns). |
 | `logLevel` | String | No | `"info"` | Pino log level for this origin (`trace`, `debug`, `info`, `warn`, `error`, `fatal`). |
 | `exposeErrors` | Boolean | No | `false` | When `true`, Speedis includes a descriptive `msg` field in the JSON response body of internal error responses (e.g. 500 / 503 / 504). Leave it as `false` in production to avoid leaking internal details. |
 | `metrics` | Boolean | No | `true` | Enables Prometheus metrics (`speedis_http_requests_total`, `speedis_http_responses_total`, `speedis_http_responses_duration`, `speedis_tcp_connections`) for this origin. |
@@ -179,6 +180,23 @@ The schema for an origin sets `additionalProperties: false`; any field not liste
 | `variantsTracker` | Object | No | — | [Variant Tracker](#variant-tracker) settings — counts how many distinct response shapes a URL produces. |
 | `cache` | Object | No | — | [Cache configuration object](#cache-configuration-object). |
 | `redis` | Object | Conditional | — | [Redis configuration object](#redis-configuration-object). **Required** whenever `cache` or `variantsTracker` is present and enabled (validated by a root-level conditional rule in the schema). |
+
+### URL patterns
+
+The `prefix` of an origin is used **only to select the origin** that handles a request. From that point on, Speedis works with the **request path**: the URL without the prefix and **including the query string**. Every regular expression of every module is tested against that path:
+
+| Setting | Module |
+|---------|--------|
+| `cache.cacheables[].urlPattern` | Cache |
+| `bff.transformations[].urlPattern` | BFF |
+| `variantsTracker.urlPatterns[]` | Variant Tracker |
+
+For an origin with `"prefix": "/cache"`, the request `GET /cache/api/users/1?lang=es` is evaluated as `/api/users/1?lang=es`. Therefore:
+
+- Do **not** include the prefix in the patterns: `/api/users/.*` matches, `/cache/api/users/.*` does not.
+- Anchors work on the path: `^/api/users/` matches and `^/cache/api/users/` does not. Remember that the query string is part of the path, so a pattern ending in `$` must take it into account.
+- Patterns are regular expressions, not globs, and they are not anchored unless you add `^` or `$`. `/api/users/*` means `/api/users` followed by zero or more `/`, and also matches `/api/usersX`. Use `/api/users/.*` or `^/api/users/` instead.
+- Changing the `prefix` of an origin does not require changing its patterns.
 
 ### Origin configuration object
 
@@ -338,7 +356,7 @@ Speedis allows transformations to be applied to requests and responses it handle
 
 ##### How Transformations Are Applied
 
-**Important**: All transformations whose `urlPattern` matches the request URL are applied **in the order they appear** in the `transformations` array.
+**Important**: All transformations whose `urlPattern` matches the [request path](#url-patterns) are applied **in the order they appear** in the `transformations` array.
 
 - **Multiple matches**: If a URL matches multiple patterns, all matching transformations are applied sequentially
 - **Order matters**: Define specific patterns first, generic patterns last
@@ -407,16 +425,73 @@ For the full catalog — every built-in action, its parameters and its phase com
 
 ### Variant Tracker
 
-The Variant Tracker observes the responses Speedis sends for selected URLs and counts how many distinct response shapes they produce, computing an MD5 fingerprint of the body for each variant and incrementing a sorted-set counter in Redis (`vary:<cacheKey>`). It also emits a weak `ETag` header (`W/"<fingerprint>"`) on tracked responses. This is useful to spot endpoints that fragment the cache (one entry per call) without you noticing.
+The Variant Tracker observes the responses Speedis sends for selected URLs and counts how many distinct response shapes they produce, computing an MD5 fingerprint of the body for each variant and incrementing a sorted-set counter in Redis (`vary:<cacheKey>`). The `ETag` header of the response is never modified. This is useful to spot endpoints that fragment the cache (one entry per call) without you noticing.
 
 > The Variant Tracker reuses Redis to store its counters, so the `redis` block is mandatory whenever this module is enabled.
 
-The counters are stored under `vary:<key>`. `<key>` is the cache key of the request when the cache module generated one. When there is none (the cache is disabled, or a hook answered the request before the cache key was generated, e.g. a `401` while resolving the user), Speedis builds it as `<origin id>:<METHOD>:<path>`, using the same format as the cache key, with the query parameters **always sorted** so the same URL with its parameters in a different order is counted once. This fallback key does not include the request body fingerprint nor the fields named by the `Vary` header, so `POST` requests to the same URL with different bodies share one counter.
+#### Data stored in Redis
+
+There is **one sorted set per tracked resource**, stored under `vary:<key>`:
+
+- **Key** (`vary:<key>`): identifies the resource. `<key>` is the cache key of the request when the cache module generated one. When there is none (the cache is disabled, or a hook answered the request before the cache key was generated, e.g. a `401` while resolving the user), Speedis builds it as `<origin id>:<METHOD>:<path>`, using the same format as the cache key, with the query parameters **always sorted** so the same URL with its parameters in a different order is counted once. This fallback key does not include the request body fingerprint nor the fields named by the `Vary` header, so `POST` requests to the same URL with different bodies share one counter.
+- **Member**: the fingerprint of the response (see below).
+- **Score**: how many times that fingerprint has been served.
+
+##### Fingerprint of each response
+
+Every response to a tracked URL is counted. Only a **`200` response with a body** is fingerprinted from its body; in any other case the fingerprint is just the **status code**:
+
+| Response | Fingerprint (member) |
+|----------|----------------------|
+| `200` with body | MD5 of the body, after the `VariantsTracker` transformations and, for JSON, after sorting the keys. It is a 32 characters hexadecimal string. |
+| `200` without body (e.g. `HEAD`) | `200` |
+| Any other status code (`201`, `204`, `304`, `301`, `404`, `500`...), with or without body | The status code, e.g. `404`. |
+
+Using the status code means that:
+
+- A URL that fails systematically is easy to spot: the score of the `500` (or `404`, `504`...) member says how many times it happened, and it can be compared with the score of the MD5 members, which are the successful responses.
+- The content of error responses is never fingerprinted, so error messages that are different on every request (for instance, those that include the request id) do not create a new variant each time.
+- The `304` member counts how many times a client reused its copy.
+
+The status code can never collide with the fingerprint of a body, because the latter always has 32 characters.
+
+A sorted set with many members that are MD5 hashes means that the resource returns many different bodies, so its cache entries are fragmented. You can inspect it with, for example, `ZRANGE vary:<key> 0 -1 WITHSCORES REV`. Take into account that `ZCARD vary:<key>` also counts the members that are status codes (`404`, `304`...), so it is not strictly the number of body variants.
+
+#### Configuration
 
 | Field | Type | Mandatory | Default | Description |
 |-------|------|-----------|---------|-------------|
 | `enabled` | Boolean | No | `true` | Enables the Variant Tracker for this origin. |
-| `urlPatterns` | [String] | Yes when `enabled !== false` | — | Regular expressions; only requests whose URL matches at least one of them are tracked. |
+| `urlPatterns` | [String] | Yes when `enabled !== false` | — | Regular expressions tested against the [request path](#url-patterns) (without the origin `prefix`, including the query string); only requests that match at least one of them are tracked. |
+| `ttl` | Integer (≥ 1) | No | — (no expiration) | Seconds a `vary:<key>` sorted set is kept **without receiving a new tracked response**. See [Limits](#limits). |
+| `maxVariants` | Integer (≥ 1) | No | — (no limit) | Maximum number of **members (variants) each `vary:<key>` sorted set can hold**. See [Limits](#limits). |
+
+#### Limits
+
+Both settings are **optional and independent**. When they are not set, the sorted sets neither expire nor have a size limit, which for an endpoint that returns a different body on every call means one new member per request, forever.
+
+- **`ttl` — lifetime of each sorted set.** After every tracked response Speedis renews the expiration of that response's `vary:<key>` (`EXPIRE`). It is a *sliding* expiration: a sorted set is removed from Redis only when its resource has received no tracked response for `ttl` seconds. When it expires, its counters start from zero.
+- **`maxVariants` — number of elements of each sorted set.** After every tracked response Speedis trims that response's `vary:<key>` to its `maxVariants` members with the highest scores (`ZREMRANGEBYRANK`). The variants with the **lowest counters** are discarded; ties are resolved by the lexicographic order of the fingerprint. A newly seen variant starts with a score of `1`, so once the limit is reached it may be discarded right away unless it already had a higher score. A sorted set that stays at `maxVariants` members is itself the signal that the resource is fragmenting.
+
+> **What the limits do not do:** neither of them limits the **number of `vary:*` keys**. There is one key per distinct tracked resource (per cache key), and `maxVariants` only bounds the size of each one. The total number of keys is bounded in practice by `ttl` (keys of resources that are no longer requested disappear) and by the `urlPatterns` that decide what is tracked. Note that when the cache is private per user, the cache key includes the user, so there is one `vary:` key per user and resource.
+
+Each tracked response sends one extra Redis command per configured limit (`EXPIRE` for `ttl`, `ZREMRANGEBYRANK` for `maxVariants`) in addition to the `ZINCRBY` that counts the variant. They are sent one after another, not in a transaction, so a sorted set can momentarily exceed `maxVariants` until the next tracked response trims it. Setting at least `ttl` is recommended in production.
+
+Example:
+
+```json
+"variantsTracker": {
+    "urlPatterns": ["/api/products/"],
+    "ttl": 86400,
+    "maxVariants": 50
+}
+```
+
+##### How the body is normalized
+
+When the response is JSON (`Content-Type: application/json` or any `+json` type, such as `application/problem+json`), the body is parsed and serialized again with the keys of every object sorted alphabetically, so two bodies that only differ in the order of their keys have the same fingerprint. The order of the elements of an array is preserved. A body that cannot be parsed is fingerprinted as it is, and the error is logged.
+
+> **Limitation:** since the body goes through `JSON.parse` and `JSON.stringify`, the numbers are normalized the way JavaScript does it. Integers beyond `2^53` lose precision, and `1.0` and `1` are the same value. As a consequence, two bodies that differ only in such numbers may get the same fingerprint, and the fingerprint is not the hash of the exact bytes the client receives. Other content types are fingerprinted byte by byte, without normalization.
 
 Within a tracked response you can run BFF transformations under the `VariantsTracker` phase to **normalize** the body before fingerprinting (e.g. drop volatile fields). Those transformations don't affect the response sent to the client; they only shape the input to the MD5 hash.
 
@@ -485,7 +560,7 @@ Each entry in `cacheables` matches a subset of URLs and (optionally) overrides t
 
 | Field | Type | Mandatory | Default | Description |
 |-------|------|-----------|---------|-------------|
-| `urlPattern` | String | Yes | — | Regular expression compiled with `new RegExp(...)` and tested against the request's raw URL (including query string). The first matching entry wins; order is preserved from the JSON array. |
+| `urlPattern` | String | Yes | — | Regular expression compiled with `new RegExp(...)` and tested against the [request path](#url-patterns) (without the origin `prefix`, including the query string). The first matching entry wins; order is preserved from the JSON array. |
 | `cacheSettings` | Object | No | Inherits from `defaultCacheSettings` | Override cache behavior for this URL pattern. Fields not provided are inherited (see [Cache settings object](#cache-settings-object)). |
 
 The schema rejects any other property and requires at least one entry in the array.

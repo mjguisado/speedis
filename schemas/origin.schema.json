@@ -761,6 +761,16 @@
           "items": {
             "type": "string"
           }
+        },
+        "ttl": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Seconds a vary:<key> sorted set is kept without receiving any new tracked response. The expiration is renewed on every tracked response. When absent, the sorted sets never expire."
+        },
+        "maxVariants": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum number of members (variants) each vary:<key> sorted set can hold. When exceeded, the variants with the lowest counters are discarded. It does not limit the number of vary:* keys. When absent, there is no limit."
         }
       }
     },

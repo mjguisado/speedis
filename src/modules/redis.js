@@ -162,6 +162,8 @@ export async function initRedis(server, opts) {
                 return finalize(timedClient.unlink(...args))
             case 'zincrby':
                 return finalize(timedClient.zIncrBy(...args))
+            case 'zremrangebyrank':
+                return finalize(timedClient.zRemRangeByRank(...args))
             default:
                 throw new Error(`Origin: ${opts.id}. Redis command ${command} not supported.`)
         }
