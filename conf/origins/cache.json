@@ -68,6 +68,9 @@
                 "urlPattern": "/mocks/public/status/.*"
             },
             {
+                "urlPattern": "/mocks/public/variants/constant/.*"
+            },
+            {
                 "urlPattern": "/mocks/public/soap/*",
                 "cacheSettings": {
                     "methods": [ "POST" ]
@@ -103,6 +106,18 @@
                                 "403": "no-store",
                                 "5xx": "no-cache"
                             }
+                        }
+                    }
+                ]
+            },
+            {
+                "urlPattern": "/mocks/public/variants/constant/.*",
+                "actions": [
+                    {
+                        "phase": "OriginResponse",
+                        "uses": "headers:setHeaders",
+                        "with": {
+                            "Cache-Control": "public, max-age=3600"
                         }
                     }
                 ]

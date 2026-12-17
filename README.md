@@ -123,6 +123,9 @@ Speedis can extract user identifiers from the following [HTTP authentication](ht
 ### Observability.
 The application exposes operational metrics using Prometheus, a powerful open-source monitoring and alerting toolkit. These metrics provide valuable insights into the performance, health, and resource usage of the application, enabling proactive monitoring and troubleshooting. Prometheus can scrape these metrics at regular intervals, allowing for the collection, storage, and visualization of key performance data in real time.
 
+### Variant Tracker analysis.
+The optional Variant Tracker records, for each URL, how many different responses it produces. The script `tools/variant-analyzer.js` reads that data from Redis and ranks the URLs by the number of requests to the origin that a cache could save, which helps to decide what is worth caching. See [doc/VariantAnalyzer.md](./doc/VariantAnalyzer.md).
+
 ## Speedis configuration.
 You can find more information about Speedis configuration in [doc/Configuration.md](./doc/Configuration.md).
 

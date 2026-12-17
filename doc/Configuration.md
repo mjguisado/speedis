@@ -495,6 +495,16 @@ When the response is JSON (`Content-Type: application/json` or any `+json` type,
 
 Within a tracked response you can run BFF transformations under the `VariantsTracker` phase to **normalize** the body before fingerprinting (e.g. drop volatile fields). Those transformations don't affect the response sent to the client; they only shape the input to the MD5 hash.
 
+##### Analyzing the collected data
+
+The repository includes a read-only command line tool that reads the `vary:*` keys and lists the tracked URLs ordered by the number of requests to the origin that a cache could save:
+
+```bash
+node tools/variant-analyzer.js --redis redis://localhost:6379
+```
+
+See [doc/VariantAnalyzer.md](./VariantAnalyzer.md) for its options and for how to read the result.
+
 ### Cache configuration object
 
 > **Known limitation:** Speedis currently does **not** cache responses that include a `Vary` header. Such responses are forwarded to the client but never stored. Subsequent requests for the same resource will always be forwarded to the origin. Content negotiation based on request headers (`Accept-Encoding`, `Accept-Language`, `User-Agent`, etc.) is therefore not supported by the cache. See [RFC 9111 §4.1](https://www.rfc-editor.org/rfc/rfc9111.html#name-calculating-cache-keys-with) for the spec behavior.
